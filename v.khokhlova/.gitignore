@@ -25,3 +25,20 @@ task31_client
 task32_server
 task32_client
 *.o
+
+# NFS temporary files
+.nfs*
+
+# PID files
+*.pid
+
+# Compiled binaries
+task30_server
+task30_client
+task31_server
+task31_client
+task32_server
+task32_client
+
+# Object files
+*.o
