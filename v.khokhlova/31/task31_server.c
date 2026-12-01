@@ -1,207 +1,219 @@
+#ifdef __sun
+#define __EXTENSIONS__
+#else
+#define _GNU_SOURCE
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define SOCKET_PATH "/tmp/task31_vkhokhlova.sock"
-#define PID_FILE ".task31_server.pid"
-#define BUFFER_SIZE 1024
-#define MAX_CLIENTS 64
+#define CLIENT_LIMIT 64
+#define BUFFER_SIZE 1
 
-static volatile sig_atomic_t stop_server = 0;
+static volatile sig_atomic_t server_active = 1;
 
-static void handle_signal(int signal_number)
+static hrtime_t start_times[CLIENT_LIMIT + 1];
+static size_t byte_counts[CLIENT_LIMIT + 1];
+
+static void stop_server(int signal_number)
 {
     (void)signal_number;
-    stop_server = 1;
+    server_active = 0;
 }
 
-static int write_all(int fd, const char *data, size_t length)
+static void setup_signals(void)
 {
-    size_t sent = 0;
-
-    while (sent < length) {
-        ssize_t count = write(fd, data + sent, length - sent);
-
-        if (count > 0) {
-            sent += (size_t)count;
-        } else if (count == -1 && errno == EINTR) {
-            continue;
-        } else {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-int main(void)
-{
-    int server_fd;
-    int clients[MAX_CLIENTS];
-    struct sockaddr_un address;
     struct sigaction action;
-    struct pollfd fds[MAX_CLIENTS + 1];
-    char buffer[BUFFER_SIZE];
-    FILE *pid_file;
-    int i;
-
-    for (i = 0; i < MAX_CLIENTS; i++) {
-        clients[i] = -1;
-    }
-
     memset(&action, 0, sizeof(action));
-    action.sa_handler = handle_signal;
+
+    action.sa_handler = stop_server;
     sigemptyset(&action.sa_mask);
 
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
 
-    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    signal(SIGTTOU, SIG_IGN);
+}
 
-    if (server_fd == -1) {
+static int create_listener(void)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (fd == -1) {
         perror("socket");
-        return EXIT_FAILURE;
+        return -1;
     }
 
-    unlink(SOCKET_PATH);
-
+    struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
+
     strncpy(address.sun_path, SOCKET_PATH,
             sizeof(address.sun_path) - 1);
 
-    if (bind(server_fd, (struct sockaddr *)&address,
+    unlink(SOCKET_PATH);
+
+    if (bind(fd, (struct sockaddr *)&address,
              sizeof(address)) == -1) {
         perror("bind");
-        close(server_fd);
-        return EXIT_FAILURE;
+        close(fd);
+        return -1;
     }
 
-    if (listen(server_fd, MAX_CLIENTS) == -1) {
+    if (listen(fd, 16) == -1) {
         perror("listen");
-        close(server_fd);
+        close(fd);
         unlink(SOCKET_PATH);
-        return EXIT_FAILURE;
+        return -1;
     }
 
-    pid_file = fopen(PID_FILE, "w");
+    return fd;
+}
 
-    if (pid_file == NULL) {
-        perror("fopen");
-        close(server_fd);
-        unlink(SOCKET_PATH);
-        return EXIT_FAILURE;
+static void initialize_poll(struct pollfd *items)
+{
+    for (int i = 0; i <= CLIENT_LIMIT; i++) {
+        items[i].fd = -1;
+        items[i].events = POLLIN;
+        items[i].revents = 0;
+    }
+}
+
+static void register_client(struct pollfd *items, int client_fd)
+{
+    for (int i = 1; i <= CLIENT_LIMIT; i++) {
+        if (items[i].fd == -1) {
+            items[i].fd = client_fd;
+            items[i].events = POLLIN;
+            items[i].revents = 0;
+
+            start_times[i] = gethrtime();
+            byte_counts[i] = 0;
+
+            return;
+        }
     }
 
-    fprintf(pid_file, "%ld\n", (long)getpid());
-    fclose(pid_file);
+    fprintf(stderr, "Maximum number of clients reached\n");
+    close(client_fd);
+}
 
-    printf("Server is working, waiting for clients. Make stop to stop server\n");
-    fflush(stdout);
+static void accept_client(int listener, struct pollfd *items)
+{
+    int client_fd = accept(listener, NULL, NULL);
 
-    while (!stop_server) {
-        int result;
+    if (client_fd == -1) {
+        if (errno != EINTR)
+            perror("accept");
+        return;
+    }
 
-        fds[0].fd = server_fd;
-        fds[0].events = POLLIN;
-        fds[0].revents = 0;
+    register_client(items, client_fd);
+}
 
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            fds[i + 1].fd = clients[i];
-            fds[i + 1].events = POLLIN;
-            fds[i + 1].revents = 0;
+static void remove_client(struct pollfd *item)
+{
+    close(item->fd);
+    item->fd = -1;
+    item->revents = 0;
+}
+
+static void process_clients(struct pollfd *items)
+{
+    for (int i = 1; i <= CLIENT_LIMIT; i++) {
+        if (items[i].fd == -1)
+            continue;
+
+        if (items[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char symbol;
+            ssize_t result = read(items[i].fd, &symbol, BUFFER_SIZE);
+
+            if (result > 0) {
+                byte_counts[i] += (size_t)result;
+
+                symbol = (char)toupper((unsigned char)symbol);
+
+                if (write(STDOUT_FILENO, &symbol, 1) == -1 &&
+                    errno != EINTR)
+                    perror("write");
+
+            } else if (result == 0) {
+                hrtime_t end_time = gethrtime();
+
+                double elapsed =
+                    (double)(end_time - start_times[i]) / 1000000000.0;
+
+                fprintf(stderr,
+                        "\nClient %d: %lu bytes, time: %.6f seconds\n",
+                        i,
+                        (unsigned long)byte_counts[i],
+                        elapsed);
+
+                remove_client(&items[i]);
+
+            } else if (errno != EINTR) {
+                remove_client(&items[i]);
+            }
         }
 
-        result = poll(fds, MAX_CLIENTS + 1, -1);
+        items[i].revents = 0;
+    }
+}
 
-        if (result == -1) {
-            if (errno == EINTR) {
+int main(void)
+{
+    setup_signals();
+
+    int listener = create_listener();
+
+    if (listener == -1)
+        return EXIT_FAILURE;
+
+    struct pollfd connections[CLIENT_LIMIT + 1];
+    initialize_poll(connections);
+
+    connections[0].fd = listener;
+    connections[0].events = POLLIN;
+
+    printf("Server 31 listening on %s\n", SOCKET_PATH);
+    fflush(stdout);
+
+    while (server_active) {
+        int count = poll(connections, CLIENT_LIMIT + 1, -1);
+
+        if (count == -1) {
+            if (errno == EINTR)
                 continue;
-            }
 
             perror("poll");
             break;
         }
 
-        if (stop_server) {
-            break;
-        }
+        if (connections[0].revents & POLLIN)
+            accept_client(listener, connections);
 
-        if (fds[0].revents & POLLIN) {
-            int client_fd = accept(server_fd, NULL, NULL);
-
-            if (client_fd != -1) {
-                int added = 0;
-
-                for (i = 0; i < MAX_CLIENTS; i++) {
-                    if (clients[i] == -1) {
-                        clients[i] = client_fd;
-                        added = 1;
-                        break;
-                    }
-                }
-
-                if (!added) {
-                    close(client_fd);
-                }
-            } else if (errno != EINTR) {
-                perror("accept");
-            }
-        }
-
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            if (clients[i] == -1) {
-                continue;
-            }
-
-            if (fds[i + 1].revents &
-                (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-                ssize_t count = read(clients[i], buffer,
-                                     sizeof(buffer));
-
-                if (count > 0) {
-                    ssize_t j;
-
-                    for (j = 0; j < count; j++) {
-                        buffer[j] = (char)toupper(
-                            (unsigned char)buffer[j]);
-                    }
-
-                    if (write_all(STDOUT_FILENO, buffer,
-                                  (size_t)count) == -1) {
-                        perror("write");
-                    }
-                } else if (count == 0) {
-                    close(clients[i]);
-                    clients[i] = -1;
-                } else if (errno != EINTR) {
-                    perror("read");
-                    close(clients[i]);
-                    clients[i] = -1;
-                }
-            }
-        }
+        process_clients(connections);
     }
 
-    for (i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i] != -1) {
-            close(clients[i]);
-        }
+    for (int i = 1; i <= CLIENT_LIMIT; i++) {
+        if (connections[i].fd != -1)
+            close(connections[i].fd);
     }
 
-    close(server_fd);
+    close(listener);
     unlink(SOCKET_PATH);
-    unlink(PID_FILE);
-
-    printf("Server closed.\n");
-    fflush(stdout);
 
     return EXIT_SUCCESS;
 }

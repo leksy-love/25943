@@ -1,219 +1,275 @@
+#ifdef __sun
+#define __EXTENSIONS__
+#else
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
-
 #define SOCKET_PATH "/tmp/task31_vkhokhlova.sock"
-#define BUFFER_SIZE 1024
+#define MAX_LINE 1024
 
-static struct termios old_terminal;
-static int terminal_changed = 0;
-static volatile sig_atomic_t interrupted = 0;
+static struct termios terminal_settings;
+static bool settings_saved = false;
+static bool terminal_changed = false;
 
-static void handle_signal(int signal_number)
+typedef struct {
+    char value[MAX_LINE];
+    size_t length;
+} Message;
+
+static void restore_input(void)
 {
-    (void)signal_number;
-    interrupted = 1;
-}
-
-static void restore_terminal(void)
-{
-    if (terminal_changed) {
-        tcsetattr(STDIN_FILENO, TCSANOW, &old_terminal);
-        terminal_changed = 0;
+    if (settings_saved && terminal_changed) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &terminal_settings);
+        terminal_changed = false;
     }
 }
 
-static int set_terminal_mode(void)
+static void on_exit_signal(int sig)
 {
-    struct termios raw;
-
-    if (!isatty(STDIN_FILENO)) {
-        return 0;
-    }
-
-    if (tcgetattr(STDIN_FILENO, &old_terminal) == -1) {
-        perror("tcgetattr");
-        return -1;
-    }
-
-    raw = old_terminal;
-
-    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG | IEXTEN);
-    raw.c_iflag &= (tcflag_t)~(IXON | IXOFF | ICRNL | INLCR | IGNCR);
-
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == -1) {
-        perror("tcsetattr");
-        return -1;
-    }
-
-    terminal_changed = 1;
-    return 0;
+    (void)sig;
+    restore_input();
+    _exit(0);
 }
 
-static int send_all(int fd, const char *data, size_t length)
+static void install_handlers(void)
 {
-    size_t sent = 0;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
 
-    while (sent < length) {
-        ssize_t count = write(fd, data + sent, length - sent);
+    action.sa_handler = on_exit_signal;
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
 
-        if (count > 0) {
-            sent += (size_t)count;
-        } else if (count == -1 && errno == EINTR) {
-            continue;
-        } else {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+
+    atexit(restore_input);
+}
+
+static void set_input_mode(void)
+{
+    if (!isatty(STDIN_FILENO))
+        return;
+
+    if (!settings_saved) {
+        if (tcgetattr(STDIN_FILENO, &terminal_settings) == -1)
+            return;
+        settings_saved = true;
+    }
+
+    struct termios new_settings = terminal_settings;
+    new_settings.c_lflag &= ~(ICANON | ECHO);
+    new_settings.c_cc[VMIN] = 1;
+    new_settings.c_cc[VTIME] = 0;
+
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &new_settings) == 0)
+        terminal_changed = true;
+}
+
+static void erase_character(Message *msg)
+{
+    if (msg->length == 0)
+        return;
+
+    msg->length--;
+    msg->value[msg->length] = '\0';
+
+    if (isatty(STDIN_FILENO))
+        write(STDOUT_FILENO, "\b \b", 3);
+}
+
+static void skip_control_sequence(void)
+{
+    struct termios current;
+
+    if (!terminal_changed ||
+        tcgetattr(STDIN_FILENO, &current) == -1)
+        return;
+
+    struct termios temporary = current;
+    temporary.c_cc[VMIN] = 0;
+    temporary.c_cc[VTIME] = 1;
+
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &temporary) == -1)
+        return;
+
+    unsigned char c;
+
+    while (read(STDIN_FILENO, &c, 1) == 1) {
+        if ((c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '~')
+            break;
+    }
+
+    tcsetattr(STDIN_FILENO, TCSANOW, &current);
+}
+
+static int read_message(Message *msg)
+{
+    msg->length = 0;
+    msg->value[0] = '\0';
+
+    bool interactive = isatty(STDIN_FILENO);
+
+    while (1) {
+        struct pollfd descriptor;
+        descriptor.fd = STDIN_FILENO;
+        descriptor.events = POLLIN;
+        descriptor.revents = 0;
+
+        int status = poll(&descriptor, 1, -1);
+
+        if (status == -1) {
+            if (errno == EINTR)
+                continue;
             return -1;
         }
-    }
 
-    return 0;
+        unsigned char c;
+        ssize_t received = read(STDIN_FILENO, &c, 1);
+
+        if (received == -1) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+
+        if (received == 0)
+            return (int)msg->length;
+
+        if (interactive && c == 0x04)
+            return (int)msg->length;
+
+        if (c == 0x1B) {
+            skip_control_sequence();
+            continue;
+        }
+
+        if (interactive && (c == 0x08 || c == 0x7F)) {
+            erase_character(msg);
+            continue;
+        }
+
+        if (c == '\r' || c == '\n') {
+            if (msg->length < MAX_LINE - 1)
+                msg->value[msg->length++] = '\n';
+
+            msg->value[msg->length] = '\0';
+
+            if (interactive)
+                write(STDOUT_FILENO, "\n", 1);
+
+            return (int)msg->length;
+        }
+
+        if (c < 0x20 || c > 0x7E)
+            continue;
+
+        if (msg->length == MAX_LINE - 1)
+            return (int)msg->length;
+
+        msg->value[msg->length++] = (char)c;
+        msg->value[msg->length] = '\0';
+
+        if (interactive)
+            write(STDOUT_FILENO, &c, 1);
+    }
 }
 
-static void discard_escape_sequence(void)
+static int connect_to_server(void)
 {
-    struct pollfd input;
-    unsigned char byte;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 
-    input.fd = STDIN_FILENO;
-    input.events = POLLIN;
-    input.revents = 0;
-
-    if (poll(&input, 1, 30) <= 0) {
-        return;
+    if (fd == -1) {
+        perror("socket");
+        return -1;
     }
 
-    if (read(STDIN_FILENO, &byte, 1) != 1) {
-        return;
-    }
+    struct sockaddr_un server;
+    memset(&server, 0, sizeof(server));
+    server.sun_family = AF_UNIX;
 
-    if (byte != '[' && byte != 'O') {
-        return;
-    }
+    strncpy(server.sun_path, SOCKET_PATH,
+            sizeof(server.sun_path) - 1);
 
-    while (poll(&input, 1, 30) > 0) {
-        if (read(STDIN_FILENO, &byte, 1) != 1) {
+    for (int i = 0; i < 20; i++) {
+        if (connect(fd, (struct sockaddr *)&server,
+                    sizeof(server)) == 0)
+            return fd;
+
+        if (errno != ENOENT && errno != ECONNREFUSED)
             break;
+
+        poll(NULL, 0, 50);
+    }
+
+    perror("connect");
+    close(fd);
+    return -1;
+}
+
+static bool transmit_message(int fd, const Message *msg)
+{
+    size_t offset = 0;
+
+    while (offset < msg->length) {
+        ssize_t count = write(fd, msg->value + offset,
+                              msg->length - offset);
+
+        if (count == -1) {
+            if (errno == EINTR)
+                continue;
+            return false;
         }
 
-        if (byte >= 0x40 && byte <= 0x7E) {
-            break;
-        }
+        if (count == 0)
+            return false;
+
+        offset += (size_t)count;
     }
+
+    return true;
 }
 
 int main(void)
 {
-    int socket_fd;
-    struct sockaddr_un address;
-    struct sigaction action;
-    char line[BUFFER_SIZE];
-    size_t line_length = 0;
+    install_handlers();
 
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = handle_signal;
-    sigemptyset(&action.sa_mask);
+    int socket_fd = connect_to_server();
 
-    sigaction(SIGTERM, &action, NULL);
-    sigaction(SIGHUP, &action, NULL);
-    signal(SIGPIPE, SIG_IGN);
-
-    atexit(restore_terminal);
-
-    socket_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-
-    if (socket_fd == -1) {
-        perror("socket");
+    if (socket_fd == -1)
         return EXIT_FAILURE;
-    }
 
-    memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    strncpy(address.sun_path, SOCKET_PATH,
-            sizeof(address.sun_path) - 1);
+    set_input_mode();
 
-    if (connect(socket_fd, (struct sockaddr *)&address,
-                sizeof(address)) == -1) {
-        perror("connect");
-        close(socket_fd);
-        return EXIT_FAILURE;
-    }
+    Message msg;
 
-    if (set_terminal_mode() == -1) {
-        close(socket_fd);
-        return EXIT_FAILURE;
-    }
+    while (1) {
+        int count = read_message(&msg);
 
-    printf("Connected. Ctrl+D to stop client.\n");
-    fflush(stdout);
-
-    while (!interrupted) {
-        unsigned char byte;
-        ssize_t count = read(STDIN_FILENO, &byte, 1);
-
-        if (count == -1 && errno == EINTR) {
-            continue;
-        }
-
-        if (count <= 0) {
+        if (count <= 0)
             break;
-        }
 
-        if (byte == 0x04) {
+        if (!transmit_message(socket_fd, &msg))
             break;
-        }
-
-        if (byte == 0x03) {
-            continue;
-        }
-
-        if (byte == 0x1B) {
-            discard_escape_sequence();
-            continue;
-        }
-
-        if (byte == 0x7F || byte == 0x08) {
-            if (line_length > 0) {
-                line_length--;
-                write(STDOUT_FILENO, "\b \b", 3);
-            }
-
-            continue;
-        }
-
-        if (byte == '\r' || byte == '\n') {
-            line[line_length++] = '\n';
-
-            if (send_all(socket_fd, line, line_length) == -1) {
-                perror("send");
-                break;
-            }
-
-            write(STDOUT_FILENO, "\n", 1);
-            line_length = 0;
-            continue;
-        }
-
-        if (byte >= 0x20 && byte <= 0x7E &&
-            line_length < BUFFER_SIZE - 1) {
-            line[line_length++] = (char)byte;
-            write(STDOUT_FILENO, &byte, 1);
-        }
     }
 
-    restore_terminal();
-    shutdown(socket_fd, SHUT_WR);
+    restore_input();
     close(socket_fd);
-    printf("Client leave.\n");
+
     return EXIT_SUCCESS;
 }
 

@@ -9,12 +9,19 @@
 #include <sys/un.h>
 #include <sys/types.h>
 #include <sys/file.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define SOCKET_PATH "/tmp/task32_vkhokhlova.sock"
 #define PID_FILE ".task32_server.pid"
 #define BUFFER_SIZE 1024
 #define MAX_CLIENTS 64
+
+struct client_info {
+    int fd;
+    size_t bytes;
+    hrtime_t start_time;
+};
 
 static volatile sig_atomic_t io_event = 0;
 static volatile sig_atomic_t stop_server = 0;
@@ -77,7 +84,7 @@ static int make_async(int fd)
 int main(void)
 {
     int server_fd;
-    int clients[MAX_CLIENTS];
+    struct client_info clients[MAX_CLIENTS];
     struct sockaddr_un address;
     struct sigaction action;
     sigset_t io_set;
@@ -87,7 +94,8 @@ int main(void)
     int i;
 
     for (i = 0; i < MAX_CLIENTS; i++) {
-        clients[i] = -1;
+        clients[i].fd = -1;
+        clients[i].bytes = 0;
     }
 
     memset(&action, 0, sizeof(action));
@@ -195,8 +203,10 @@ int main(void)
             }
 
             for (i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i] == -1) {
-                    clients[i] = client_fd;
+                if (clients[i].fd == -1) {
+                    clients[i].fd = client_fd;
+                    clients[i].bytes = 0;
+                    clients[i].start_time = gethrtime();
                     break;
                 }
             }
@@ -207,16 +217,18 @@ int main(void)
         }
 
         for (i = 0; i < MAX_CLIENTS; i++) {
-            if (clients[i] == -1) {
+            if (clients[i].fd == -1) {
                 continue;
             }
 
             while (1) {
-                ssize_t count = read(clients[i], buffer,
+                ssize_t count = read(clients[i].fd, buffer,
                                      sizeof(buffer));
 
                 if (count > 0) {
                     ssize_t j;
+
+                    clients[i].bytes += (size_t)count;
 
                     for (j = 0; j < count; j++) {
                         buffer[j] = (char)toupper(
@@ -228,8 +240,19 @@ int main(void)
                         perror("write");
                     }
                 } else if (count == 0) {
-                    close(clients[i]);
-                    clients[i] = -1;
+                    hrtime_t end_time = gethrtime();
+                    double elapsed =
+                        (double)(end_time - clients[i].start_time)
+                        / 1000000000.0;
+
+                    printf("\nClient %d: %lu bytes, time: %.6f seconds\n",
+                           i + 1,
+                           (unsigned long)clients[i].bytes,
+                           elapsed);
+                    fflush(stdout);
+
+                    close(clients[i].fd);
+                    clients[i].fd = -1;
                     break;
                 } else if (errno == EAGAIN ||
                            errno == EWOULDBLOCK) {
@@ -241,8 +264,8 @@ int main(void)
                     continue;
                 } else {
                     perror("read");
-                    close(clients[i]);
-                    clients[i] = -1;
+                    close(clients[i].fd);
+                    clients[i].fd = -1;
                     break;
                 }
             }
@@ -250,8 +273,8 @@ int main(void)
     }
 
     for (i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i] != -1) {
-            close(clients[i]);
+        if (clients[i].fd != -1) {
+            close(clients[i].fd);
         }
     }
 
@@ -259,7 +282,7 @@ int main(void)
     unlink(SOCKET_PATH);
     unlink(PID_FILE);
 
-    printf("Server closed.\n");
+    printf("\nServer closed.\n");
     fflush(stdout);
 
     return EXIT_SUCCESS;
