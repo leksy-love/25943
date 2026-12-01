@@ -17,3 +17,11 @@ task17
 task18
 task21
 task25
+.nfs*
+task30_server
+task30_client
+task31_server
+task31_client
+task32_server
+task32_client
+*.o
