@@ -42,3 +42,7 @@ task32_client
 
 # Object files
 *.o
+# Temporary server files
+.task32_server.pid
+fd
+revents
